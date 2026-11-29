@@ -1,0 +1,1236 @@
+#!/bin/dash
+# shellcheck disable=SC2329  # the tests run by name from run_tests' list, cleanup from its traps
+# my-say -- speak a short text aloud, at a set volume, from scripts and jobs.
+#
+# Installed as `say`, ahead of Apple's /usr/bin/say in PATH:
+# a job calls `say --volume 40 "backup done"` on a Mac and on Linux alike.
+# The programs it drives are chosen by what is there: Apple's say and
+# osascript on a Mac, flite and ALSA's amixer on Linux.
+
+SCRIPT_VERSION="1.0"
+# Optional provenance; the build id (a hash of this file) identifies the bytes.
+SCRIPT_COMMIT=""
+
+US="${0##*/}"
+SITE_CONF="/LINKS/default/site.conf"   # the ONE site path in this tool: read_site
+VRB=0; DBG=0
+CONFIG_ARG=""
+VOLUME_ARG=""        # --volume: the level in percent, wins over SAY_VOL and the config
+NO_VOLUME=0          # --no-volume
+FORCE=0              # --force
+FROM_STDIN=0         # --from-stdin
+FILTER_SAY=0         # --filter-say
+FILTER_FROM=0        # --filter-from
+TEXT=""              # the words given on the command line
+LOCKED=0             # this run holds LOCK_DIR
+SAVED=""             # "<control>|<levels>|<on|off|mixed>" lines to put back after speaking
+SPEECH=""            # apple or flite, once prepare has run
+WORK=""
+
+err() { # <code> [text]
+  _c="$1"; shift
+  printf 'ERROR %s [1]: %s\n' "$_c" "$*" 1>&2
+  exit 1
+}
+warn() { printf '%s: %s\n' "$US" "$*" 1>&2; }
+vrb() { [ "$VRB" = "1" ] && printf '    > %s\n' "$*"; return 0; }
+dbg() { [ "$DBG" = "1" ] && printf ' ~~~ %s\n' "$*" 1>&2; return 0; }
+
+# Echo a command under -V, then run it: one source for both. -q drops the
+# command's own stdout, never the echo.
+run() { # [-q] <command...>
+  _rq=""; [ "$1" = "-q" ] && { _rq=1; shift; }
+  [ "$VRB" = "1" ] && printf ' >>> %s\n' "$*"
+  if [ -n "$_rq" ]; then "$@" > /dev/null; else "$@"; fi
+}
+
+self_path() {
+  _p="$0"
+  while [ -L "$_p" ]; do
+    _l=$(readlink "$_p")
+    case "$_l" in /*) _p="$_l" ;; *) _p="${_p%/*}/$_l" ;; esac
+  done
+  printf '%s\n' "$_p"
+}
+
+version() {
+  # shasum on macOS; a minimal Linux has sha256sum only
+  if command -v shasum > /dev/null 2>&1; then _b=$(shasum -a 256 "$(self_path)"); else _b=$(sha256sum "$(self_path)"); fi
+  _b=$(printf '%s\n' "$_b" | awk '{ print substr($1, 1, 12) }')
+  [ -n "$_b" ] || err 001 "no sha256 program (shasum, sha256sum) for the build id"
+  if [ -n "$SCRIPT_COMMIT" ]; then
+    printf '%s %s (commit %s, build %s)\n' "$US" "$SCRIPT_VERSION" "$SCRIPT_COMMIT" "$_b"
+  else
+    printf '%s %s (build %s, unstamped)\n' "$US" "$SCRIPT_VERSION" "$_b"
+  fi
+}
+
+usage() {
+  cat <<_EOF
+usage: $US [-n] [-v <PERCENT>] [-f] [--from-stdin] [--filter-say] [--filter-from] [-V] [-D] [<TEXT>...]
+
+Speaks <TEXT> aloud. Every word that is not an option below is spoken,
+"-5 degrees" too; '--' ends the options.
+
+  -v, --volume <PERCENT>  the volume while speaking (0-100); the one before
+                          is put back afterwards. Wins over SAY_VOL and the
+                          config's CHANGE_VOLUME_TO. On ALSA it also sets
+                          the PCM control to 100% unless SAY_PCM is set.
+  -n, --no-volume         touch no volume or mute setting at all
+  -f, --force             speak even when the output is muted: unmuted while
+                          speaking, muted again after (ALSA: also sets
+                          FORCE_AUDIO_CONTROL to FORCED_MASTER_VOLUME)
+      --from-stdin        then speak each line read from stdin
+      --filter-say        then speak each stdin line 'SAY: <words>', the words
+      --filter-from       then speak the sender's name of the first 'From: '
+                          line on stdin: "You've got mail from: <name>"
+  -V, --verbose           each command before it runs, and what was decided
+  -D, --debug             -V, plus diagnostics on stderr
+  -h, --help              this text
+      --version           version and build id
+      --config <FILE>     this config file only
+      --create-config [<FILE>]  print the default config, or write it to a
+                          new FILE (an existing one is never overwritten)
+      --run-tests [<FILTER>]    the built-in tests (stubs: nothing is spoken)
+
+Programs, chosen by what is there (config keys):
+  speech  SAY_BIN (Apple, /usr/bin/say), else FLITE_BIN (/usr/bin/flite)
+  volume  OSASCRIPT_BIN (macOS), else AMIXER_BIN (ALSA), else none: the
+          text is spoken at the volume it finds (-V says so)
+  On macOS there is one output volume: the PCM and FORCE_AUDIO_CONTROL
+  settings are ALSA's and do nothing there.
+
+A muted output speaks nothing (exit 0) unless --force. With the config's
+VOLUME_CHANGES="" only -v and -f touch the volume (-f then only unmutes).
+Every control set is put back as it was, channel by channel.
+Flag files: FLAG_FILE_Q there -> nothing at all; FLAG_FILE_S there -> the
+text is printed and logged, not spoken. Every text spoken or printed is
+logged to syslog with the tag 'say' (LOGGER_BIN).
+Two runs never speak at once: LOCK_DIR; a run waits up to
+LOCK_WAIT_SECONDS for the other, then fails.
+
+Environment: SAY_VOL (the volume, below --volume), SAY_PCM (ALSA's PCM
+level), MY_SAY_CONFIG (a config file, first in the search).
+Config search, first found: \$MY_SAY_CONFIG, --config, the site's
+CONFIG_SEARCH_DIR/my-say.conf then /my-say (its .GLOBAL twin read first),
+~/.my-say.conf, /etc/my-say.conf, /usr/local/etc/my-say.conf. None found:
+the defaults ($US --create-config shows them), so nothing needs setting up.
+
+Exit: 0 spoken (or silenced as above), 1 an error, 2 a wrong call,
+128 + the signal when stopped (130 Ctrl-C, 143 TERM, 129 HUP, 141 PIPE).
+_EOF
+}
+
+# The defaults, in this one place: --create-config prints them, and they
+# are read before any config file, so a key a file does not set keeps them.
+default_config() {
+  _df="${CONFIG_SEARCH_DIR:-/etc}"
+  cat <<_EOF
+# my-say config -- plain shell, sourced at startup; '$US --help' explains.
+
+# Programs: the first one present is used (macOS first, then Linux).
+SAY_BIN="/usr/bin/say"              # speech: Apple's say
+FLITE_BIN="/usr/bin/flite"          # speech: flite
+OSASCRIPT_BIN="/usr/bin/osascript"  # volume: macOS
+AMIXER_BIN="/usr/bin/amixer"        # volume: ALSA
+LOGGER_BIN="/usr/bin/logger"        # each text to syslog, tag 'say'
+
+VOLUME_CHANGES="1"                  # 1: set CHANGE_VOLUME_TO while speaking; "": never touch the volume
+CHANGE_VOLUME_TO="80%"              # below SAY_VOL and --volume
+
+# ALSA only
+AMIXER_CARD="0"
+OUTPUT_AUDIO_CONTROL="Speaker"      # the control CHANGE_VOLUME_TO sets
+PCM_OUTPUT_AUDIO_CONTROL="PCM"
+CHANGE_PCM_VOLUME_TO=""             # "": PCM untouched (below SAY_PCM)
+FORCE_AUDIO_CONTROL="Master"        # --force sets it to FORCED_MASTER_VOLUME, unmuted
+FORCED_MASTER_VOLUME="100"
+
+FLAG_FILE_Q="$_df/my-say.QUIET"     # there: nothing at all
+FLAG_FILE_S="$_df/my-say.SILENT"    # there: printed and logged, not spoken
+
+LOCK_DIR="/tmp/my-say.lock"         # one run speaks at a time, every user
+LOCK_WAIT_SECONDS="120"
+PAUSE_SECONDS="1"                   # between texts read from stdin
+_EOF
+}
+
+# sh: 0 not there, 1 there ([ -r ] it: unreadable is the error), 2 cannot tell
+# Judged by the system's own answer, never by mode bits: macOS can refuse a
+# look the bits allow (TCC). On 2, _sa_m says why, for the error message.
+site_absent() {
+	[ -e "$1" ] && return 1
+	_sa_m=$(LC_ALL=C ls -d -- "$1" 2>&1 > /dev/null)
+	case $_sa_m in *": No such file or directory") return 0 ;; esac
+	if [ -n "$_sa_m" ]; then _sa_m="the system says: ${_sa_m##*: }"
+	elif [ -L "$1" ]; then _sa_m="a link to nothing"
+	else _sa_m="listed, but it cannot be looked at"; fi
+	return 2
+}
+
+# The site's search directory, from SITE_CONF; without the file, none.
+read_site() {
+  CONFIG_SEARCH_DIR=""
+  _rs_rc=0; site_absent "$SITE_CONF" || _rs_rc=$?
+  [ "$_rs_rc" = 0 ] && return 0
+  [ "$_rs_rc" = 2 ] && err 002 "cannot tell whether '$SITE_CONF' is there -- $_sa_m"
+  [ -r "$SITE_CONF" ] || err 003 "cannot read '$SITE_CONF' -- the site's directories for every tool; its group must include $(id -un)"
+  # shellcheck disable=SC1090  # the site file's path is a variable (tests point it elsewhere)
+  . "$SITE_CONF" || err 004 "'$SITE_CONF' failed to load"
+}
+
+config_search_paths() {
+  [ -z "$CONFIG_SEARCH_DIR" ] || printf '%s\n' "$CONFIG_SEARCH_DIR/my-say.conf" "$CONFIG_SEARCH_DIR/my-say"
+  printf '%s\n' "$HOME/.my-say.conf" /etc/my-say.conf /usr/local/etc/my-say.conf
+}
+
+read_config() { # <FILE>
+  [ -r "$1" ] || err 005 "config '$1' is not readable"
+  # the old hand-made config sets VRB and DBG too: the flags given win
+  _rc_v=$VRB; _rc_d=$DBG
+  # shellcheck disable=SC1090  # the config path is chosen at runtime
+  . "$1" || err 006 "config '$1' failed to load"
+  VRB=$_rc_v; DBG=$_rc_d
+  CONFIG_FILE="${CONFIG_FILE:+$CONFIG_FILE + }$1"
+}
+
+# The defaults, then the file found over them. In the site's farm the
+# global twin (<name>.GLOBAL) is read first and the file found wins.
+load_config() {
+  read_site
+  eval "$(default_config)" || err 007 "the built-in defaults failed to load"
+  CONFIG_FILE=""
+  # first found: MY_SAY_CONFIG when its file is there, else --config (which
+  # must be there), else the search
+  _cf=$CONFIG_ARG
+  [ -n "$MY_SAY_CONFIG" ] && [ -e "$MY_SAY_CONFIG" ] && _cf=$MY_SAY_CONFIG
+  if [ -n "$_cf" ]; then read_config "$_cf"; vrb "config: $CONFIG_FILE"; return 0; fi
+  while IFS= read -r _p; do
+    [ -f "$_p" ] && { _cf="$_p"; break; }
+  done <<_EOF
+$(config_search_paths)
+_EOF
+  if [ -z "$_cf" ]; then
+    vrb "no config found: the defaults ($US --create-config shows them)"
+    return 0
+  fi
+  if [ -n "$CONFIG_SEARCH_DIR" ] && [ "${_cf%/*}" = "$CONFIG_SEARCH_DIR" ] && [ -f "$_cf.GLOBAL" ]; then
+    read_config "$_cf.GLOBAL"
+  fi
+  read_config "$_cf"
+  vrb "config: $CONFIG_FILE"
+}
+
+create_config() { # [FILE]
+  read_site
+  if [ -z "$1" ]; then default_config; return 0; fi
+  [ -e "$1" ] && err 008 "'$1' exists -- not overwritten"
+  default_config > "$1" || err 009 "cannot write '$1'"
+  printf ' >>> default config written to %s\n' "$1"
+}
+
+# A level in percent as a number 0-100: "80%", "80" and "080" alike -- as
+# text, never through $((...)), which reads a leading 0 as octal.
+pct() { # <WHAT> <VALUE>
+  _pv="${2%\%}"
+  case "$_pv" in ""|*[!0-9]*) err 010 "$1 '$2' is not a volume in percent (0-100)" ;; esac
+  while :; do case "$_pv" in 0?*) _pv=${_pv#0} ;; *) break ;; esac; done
+  [ "$_pv" -le 100 ] || err 011 "$1 '$2' is over 100%"
+  printf '%s\n' "$_pv"
+}
+
+############################################################## the audio programs
+# This section alone knows the programs: which one speaks, which one sets the
+# volume, and how each is called. The rest asks it by role.
+
+speech_program() {
+  if [ -x "$SAY_BIN" ]; then SPEECH="apple"
+  elif [ -x "$FLITE_BIN" ]; then SPEECH="flite"
+  else err 012 "nothing to speak with: neither SAY_BIN '$SAY_BIN' nor FLITE_BIN '$FLITE_BIN' is there -- install flite, or set one in the config"
+  fi
+  dbg "speech: $SPEECH"
+}
+
+mixer_program() {
+  if [ -x "$OSASCRIPT_BIN" ]; then MIXER="osascript"
+  elif [ -x "$AMIXER_BIN" ]; then MIXER="amixer"
+  else MIXER="none"
+  fi
+  dbg "volume: $MIXER"
+}
+
+# The control this mixer has for a role: main (what --volume sets), pcm, force.
+mixer_control() { # <main|pcm|force>
+  case "$MIXER:$1" in
+    osascript:main) printf 'output\n' ;;
+    amixer:main) printf '%s\n' "$OUTPUT_AUDIO_CONTROL" ;;
+    amixer:pcm) printf '%s\n' "$PCM_OUTPUT_AUDIO_CONTROL" ;;
+    amixer:force) printf '%s\n' "$FORCE_AUDIO_CONTROL" ;;
+  esac
+}
+
+# "<levels> <on|off|mixed>" of a control -- on: sound, off: muted, mixed: some
+# channels muted; <levels> one per channel, comma-separated (ALSA stereo:
+# "60,45"). Nothing when the control has no level to read (a macOS output
+# with no volume, a missing ALSA control).
+mixer_get() { # <CONTROL>
+  case "$MIXER" in
+    osascript)
+      _mg=$("$OSASCRIPT_BIN" -e 'set s to get volume settings' \
+              -e 'return (output volume of s as text) & "|" & (output muted of s as text)' 2>/dev/null) || return 0
+      dbg "osascript volume settings: $_mg"
+      _ml=${_mg%%|*}; _mm=${_mg#*|}
+      case "$_ml" in ""|*[!0-9]*) return 0 ;; esac
+      case "$_mm" in true) printf '%s off\n' "$_ml" ;; *) printf '%s on\n' "$_ml" ;; esac ;;
+    amixer)
+      _mg=$("$AMIXER_BIN" -c "$AMIXER_CARD" get "$1" 2>/dev/null) || return 0
+      dbg "amixer get $1: $(printf '%s' "$_mg" | tr '\n' ' ')"
+      # the playback part of each channel's line, never its capture part
+      _mg=$(printf '%s\n' "$_mg" | sed -E 's/ Capture .*//')
+      _ml=$(printf '%s\n' "$_mg" | sed -n -E 's/.*\[([0-9]+)%\].*/\1/p' | paste -s -d , -)
+      _mm=$(printf '%s\n' "$_mg" | sed -n -E 's/.*\[(on|off)\].*/\1/p' | sort -u | paste -s -d , -)
+      [ -n "$_ml" ] || return 0
+      case "$_mm" in on|off) ;; "") _mm=on ;; *) _mm=mixed ;; esac
+      printf '%s %s\n' "$_ml" "$_mm" ;;
+  esac
+}
+
+mixer_set() { # <CONTROL> <LEVELS> <on|off|mixed>  -- mixed: the switches left as they are
+  case "$MIXER" in
+    osascript)
+      if [ "$3" = "off" ]; then _ms="with"; else _ms="without"; fi
+      run -q "$OSASCRIPT_BIN" -e "set volume output volume $2 $_ms output muted" ;;
+    amixer)
+      _ml="$(printf '%s' "$2" | sed 's/,/%,/g')%"
+      case "$3" in
+        off) run "$AMIXER_BIN" -q -c "$AMIXER_CARD" set "$1" "$_ml" mute ;;
+        on) run "$AMIXER_BIN" -q -c "$AMIXER_CARD" set "$1" "$_ml" unmute ;;
+        *) run "$AMIXER_BIN" -q -c "$AMIXER_CARD" set "$1" "$_ml" ;;
+      esac ;;
+  esac
+}
+
+speak() { # <TEXT>
+  case "$SPEECH" in
+    # on stdin, so a text that starts with '-' is never read as an option
+    apple) printf '%s\n' "$1" | run "$SAY_BIN" -f - ;;
+    flite) run "$FLITE_BIN" -t "$1" ;;
+  esac
+}
+
+############################################################## volume
+
+# Set a control for the time of speaking, its state before kept in SAVED.
+volume_to() { # <ROLE> <LEVEL|keep> <on|off|keep>
+  _vc=$(mixer_control "$1"); [ -n "$_vc" ] || return 0
+  _vs=$(mixer_get "$_vc")
+  if [ -z "$_vs" ]; then
+    vrb "volume: $MIXER has no level for '$_vc' -- left as it is"
+    return 0
+  fi
+  _vl=$2; [ "$_vl" = "keep" ] && _vl=${_vs% *}
+  _vo=$3; [ "$_vo" = "keep" ] && _vo=${_vs#* }
+  SAVED="$SAVED$_vc|${_vs% *}|${_vs#* }
+"
+  mixer_set "$_vc" "$_vl" "$_vo" || warn "could not set '$_vc' to $_vl% ($_vo) with $MIXER"
+}
+
+# Put every control back as it was, the last one set first. SAVED is emptied
+# only after the loop: a signal in the middle runs the whole of it again from
+# cleanup (setting a value twice changes nothing).
+volume_back() {
+  [ -n "$SAVED" ] || return 0
+  printf '%s' "$SAVED" | sed -n '1!G;h;$p' > "$WORK/saved" || return 0
+  while IFS='|' read -r _bc _bl _bo; do
+    [ -n "$_bc" ] || continue
+    mixer_set "$_bc" "$_bl" "$_bo" || warn "could not put '$_bc' back to $_bl% ($_bo) with $MIXER"
+  done < "$WORK/saved"
+  SAVED=""
+}
+
+muted() {
+  [ "$MIXER" = "none" ] && return 1
+  _mu=$(mixer_get "$(mixer_control main)")
+  [ "${_mu#* }" = "off" ]
+}
+
+############################################################## lock
+
+# A process with this pid exists, any user's: ps lists it, or kill -0 is
+# refused for it rather than told there is no such process (a Linux /proc
+# with hidepid hides other users' processes from ps).
+pid_alive() { # <PID>
+  ps -A -o pid= | awk -v p="$1" '$1 == p { f = 1 } END { exit !f }' && return 0
+  _pk=$(LC_ALL=C kill -0 "$1" 2>&1) && return 0
+  case "$_pk" in *"ermitted"*) return 0 ;; esac
+  return 1
+}
+
+# The lock: mkdir of LOCK_DIR, the owner's pid in it. A lock whose owner is
+# gone -- or that still has no pid a second after it was seen -- is taken
+# over, under LOCK_DIR.takeover and only while it still holds what was read,
+# so two runs never both take it over.
+lock_take() {
+  _lw=0; _lq="-"
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    _lp=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    if { [ -n "$_lp" ] && ! pid_alive "$_lp"; } || { [ -z "$_lp" ] && [ -z "$_lq" ]; }; then
+      if mkdir "$LOCK_DIR.takeover" 2>/dev/null; then
+        if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$_lp" ]; then
+          vrb "lock: $LOCK_DIR was left by ${_lp:+pid $_lp, which is gone}${_lp:-a run that wrote no pid} -- taken over"
+          rm -rf "$LOCK_DIR" 2>/dev/null || { rmdir "$LOCK_DIR.takeover"; err 013 "lock: $LOCK_DIR was left by ${_lp:+pid $_lp, which is gone}${_lp:-a run that wrote no pid}, and cannot be removed by $(id -un)"; }
+        fi
+        rmdir "$LOCK_DIR.takeover"
+        continue
+      fi
+    fi
+    _lq=$_lp
+    [ "$_lw" = 0 ] && vrb "lock: another say${_lp:+ (pid $_lp)} is speaking -- waiting up to ${LOCK_WAIT_SECONDS}s"
+    [ "$_lw" -lt "$LOCK_WAIT_SECONDS" ] || err 014 "another say${_lp:+ (pid $_lp)} has held $LOCK_DIR for ${LOCK_WAIT_SECONDS}s -- not spoken"
+    sleep 1; _lw=$((_lw + 1))
+  done
+  LOCKED=1
+  echo "$$" > "$LOCK_DIR/pid" || err 015 "lock: cannot write $LOCK_DIR/pid"
+}
+
+lock_release() {
+  [ "$LOCKED" = 1 ] || return 0
+  LOCKED=0
+  rm -rf "$LOCK_DIR"
+}
+
+############################################################## saying
+
+# What speaking needs, decided once and only when something is to be spoken
+# (a SILENT run needs no speech program): the programs, and the levels in
+# effect -- --volume, else SAY_VOL, else the config. A config's
+# VOLUME_CHANGES="" keeps its own levels out, and -v or -f still act (-f then
+# only unmutes); -n wins over everything.
+prepare() {
+  speech_program
+  mixer_program
+  LEVEL=""; PCM_LEVEL=""; FORCED_LEVEL=""
+  _pc=$VOLUME_CHANGES   # the config's word, before the flags
+  if [ "$NO_VOLUME" = 1 ]; then VOLUME_CHANGES=""
+  elif [ -n "$VOLUME_ARG" ] || [ "$FORCE" = 1 ]; then VOLUME_CHANGES=1
+  fi
+  [ "$VOLUME_CHANGES" = "1" ] || return 0
+  if [ -n "$VOLUME_ARG" ]; then LEVEL=$(pct "--volume" "$VOLUME_ARG") || exit 1
+  elif [ -n "$SAY_VOL" ]; then LEVEL=$(pct "SAY_VOL" "$SAY_VOL") || exit 1
+  elif [ -n "$CHANGE_VOLUME_TO" ] && [ "$_pc" = "1" ]; then LEVEL=$(pct "CHANGE_VOLUME_TO" "$CHANGE_VOLUME_TO") || exit 1
+  fi
+  if [ -n "$SAY_PCM" ]; then PCM_LEVEL=$(pct "SAY_PCM" "$SAY_PCM") || exit 1
+  elif [ -n "$VOLUME_ARG" ]; then PCM_LEVEL=100
+  elif [ -n "$CHANGE_PCM_VOLUME_TO" ] && [ "$_pc" = "1" ]; then PCM_LEVEL=$(pct "CHANGE_PCM_VOLUME_TO" "$CHANGE_PCM_VOLUME_TO") || exit 1
+  fi
+  FORCED_LEVEL=$(pct "FORCED_MASTER_VOLUME" "$FORCED_MASTER_VOLUME") || exit 1
+  dbg "level: ${LEVEL:-unchanged}, pcm: ${PCM_LEVEL:-unchanged}, force: $FORCE"
+}
+
+# One text: logged, then printed (SILENT) or spoken at its volume.
+say_one() { # <TEXT>
+  [ -n "$1" ] || return 0
+  if [ -x "$LOGGER_BIN" ]; then
+    "$LOGGER_BIN" -t say -- "$1" || warn "could not log it to syslog [$LOGGER_BIN]"
+  fi
+  if [ -e "$FLAG_FILE_S" ]; then
+    printf '%s\n' "$1"
+    vrb "not spoken: $FLAG_FILE_S is there"
+    return 0
+  fi
+  [ -n "$SPEECH" ] || prepare
+  [ "$LOCKED" = 1 ] || lock_take
+  if [ "$VOLUME_CHANGES" = "1" ] && [ "$MIXER" != "none" ]; then
+    if [ "$FORCE" != 1 ] && muted; then
+      vrb "not spoken: the output is muted (--force speaks anyway)"
+      return 0
+    fi
+    _st="keep"; [ "$FORCE" = 1 ] && _st="on"
+    if [ -n "$LEVEL" ] || [ "$FORCE" = 1 ]; then volume_to main "${LEVEL:-keep}" "$_st"; fi
+    [ -z "$PCM_LEVEL" ] || volume_to pcm "$PCM_LEVEL" keep
+    [ "$FORCE" = 1 ] && volume_to force "$FORCED_LEVEL" on
+  elif muted; then
+    vrb "not spoken: the output is muted, and the volume is not to be touched"
+    return 0
+  elif [ "$MIXER" = "none" ]; then
+    vrb "volume: no program to set it ($OSASCRIPT_BIN, $AMIXER_BIN) -- spoken as it is"
+  fi
+  vrb "say: $1"
+  speak "$1" || { _sr=$?; volume_back; err 016 "$SPEECH could not speak it [rc $_sr]"; }
+  volume_back
+}
+
+# The display name of a mail sender: "Name" <a@b>, a@b (Name), <a@b>, a@b.
+from_name() { # <WHAT FOLLOWS 'From: '>
+  _fn=$(printf '%s\n' "$1" | sed -n -E 's/^"?([^"<]*[^"< ])"? *<[^>]*>.*$/\1/p')
+  [ -n "$_fn" ] || _fn=$(printf '%s\n' "$1" | sed -n -E 's/^.*\(([^)]+)\)[[:space:]]*$/\1/p')
+  case "$_fn" in "=?"*) _fn="" ;; esac   # MIME-encoded: the address instead
+  [ -n "$_fn" ] || _fn=$(printf '%s\n' "$1" | sed -n -E 's/^.*<([^@>]+)@.*$/\1/p')
+  [ -n "$_fn" ] || _fn=$(printf '%s\n' "$1" | sed -n -E 's/^[[:space:]]*([^@<[:space:]]+)@.*$/\1/p')
+  [ -n "$_fn" ] || _fn=$1
+  printf '%s\n' "$_fn"
+}
+
+# The lock is let go before each read: a run waiting for its input keeps no
+# other say from speaking.
+read_stdin() {
+  _from=""
+  while lock_release; IFS= read -r _line || [ -n "$_line" ]; do
+    if [ "$FILTER_FROM" = 1 ] && [ -z "$_from" ]; then
+      _fa=$(printf '%s\n' "$_line" | sed -n -E 's/^[[:space:]]*From:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p')
+      if [ -n "$_fa" ]; then
+        _from=$(from_name "$_fa")
+        say_one "You've got mail from: $_from"
+      fi
+    fi
+    if [ "$FILTER_SAY" = 1 ]; then
+      _fs=$(printf '%s\n' "$_line" | sed -n -E 's/^[[:space:]]*SAY: (.*)$/\1/p')
+      if [ -n "$_fs" ]; then
+        [ -n "$_from" ] && { sleep "$PAUSE_SECONDS"; say_one "And he or she says:"; }
+        sleep "$PAUSE_SECONDS"; say_one "$_fs"
+      fi
+    fi
+    if [ "$FROM_STDIN" = 1 ]; then
+      say_one "$_line"
+      sleep "$PAUSE_SECONDS"
+    fi
+  done
+}
+
+cleanup() { # [EXIT CODE of a signal]
+  trap - EXIT INT TERM HUP
+  trap '' PIPE   # a closed stdout must not stop the restore below
+  volume_back
+  lock_release
+  [ -z "$WORK" ] || rm -rf "$WORK"
+  if [ -n "$1" ]; then
+    printf '%s: interrupted -- the volume is back as it was, nothing more is spoken\n' "$US" 1>&2
+    exit "$1"
+  fi
+}
+
+############################################################## tests
+
+T_OK=0; T_BAD=0
+t_fail() { echo "  FAIL  $T_NAME -- $1"; T_BAD=$((T_BAD + 1)); }
+t_pass() { T_OK=$((T_OK + 1)); }
+t_eq() { # <WHAT> <EXPECTED> <GOT>
+  if [ "$2" = "$3" ]; then t_pass; else t_fail "$1: expected '$2', got '$3'"; fi
+}
+t_has() { # <WHAT> <NEEDLE> <HAYSTACK>
+  case "$3" in *"$2"*) t_pass ;; *) t_fail "$1: '$2' not in '$3'" ;; esac
+}
+
+# Stub programs: each records its call in $T_DIR/calls; the speech stubs
+# record what they were given and the mixer's state at that moment, so a
+# test sees the volume DURING speaking. Nothing here makes a sound.
+t_world() {
+  T_DIR=$(mktemp -d "${TMPDIR:-/tmp}/my-say-test.XXXXXX") || exit 1
+  T_DIR=$(cd "$T_DIR" && pwd -P)
+  mkdir -p -- "$T_DIR/bin" "$T_DIR/site"
+  : > "$T_DIR/calls"
+  cat > "$T_DIR/bin/say" <<_EOF
+#!/bin/dash
+_in=\$(cat)
+printf 'say|%s|%s|mac=%s|alsa=%s\n' "\$*" "\$_in" "\$(cat "$T_DIR/mac" 2>/dev/null)" "\$(tr '\n' ',' < "$T_DIR/alsa" 2>/dev/null)" >> "$T_DIR/calls"
+[ -z "\$T_SAY_SLEEP" ] || sleep "\$T_SAY_SLEEP"
+exit \${T_SAY_RC:-0}
+_EOF
+  cat > "$T_DIR/bin/flite" <<_EOF
+#!/bin/dash
+printf 'flite|%s|alsa=%s\n' "\$*" "\$(tr '\n' ',' < "$T_DIR/alsa" 2>/dev/null)" >> "$T_DIR/calls"
+_EOF
+  # osascript: the state is "<level>|<true|false>" in mac
+  cat > "$T_DIR/bin/osascript" <<_EOF
+#!/bin/dash
+case "\$*" in
+  *"get volume settings"*) cat "$T_DIR/mac" ;;
+  *"set volume output volume"*)
+    _a=\$(printf '%s' "\$*" | sed -E 's/.*output volume ([0-9]+) (with|without) output muted.*/\1 \2/')
+    _l=\${_a% *}; _w=\${_a#* }
+    if [ "\$_w" = "with" ]; then _m=true; else _m=false; fi
+    printf '%s|%s\n' "\$_l" "\$_m" > "$T_DIR/mac"
+    printf 'osascript-set|%s|%s\n' "\$_l" "\$_m" >> "$T_DIR/calls" ;;
+esac
+_EOF
+  # amixer: one "<control> <levels> <states>" line per control in alsa, a
+  # comma-separated value per channel; every channel's line has a Capture
+  # part too, as a control with both prints it
+  cat > "$T_DIR/bin/amixer" <<'_EOF'
+#!/bin/dash
+_d=${0%/bin/amixer}; _a="$_d/alsa"
+[ "$1" = "-q" ] && shift
+shift 2
+_op=$1; _c=$2; _v=${3:-}; _w=${4:-}
+_s=$(grep "^$_c " "$_a") || { echo "amixer: Unable to find simple control '$_c',0" 1>&2; exit 1; }
+_lv=$(echo "$_s" | cut -d ' ' -f 2); _st=$(echo "$_s" | cut -d ' ' -f 3)
+_n=$(printf '%s\n' "$_lv" | tr ',' '\n' | wc -l | tr -d ' ')
+case "$_op" in
+  get)
+    printf "Simple mixer control '%s',0\n" "$_c"
+    _i=1
+    while [ "$_i" -le "$_n" ]; do
+      _l=$(echo "$_lv" | cut -d , -f "$_i"); _o=$(echo "$_st" | cut -d , -f "$_i")
+      if [ "$_n" = 1 ]; then _ch="Mono"; elif [ "$_i" = 1 ]; then _ch="Front Left"; else _ch="Front Right"; fi
+      printf '  %s: Playback 52 [%s%%] [-10.50dB] [%s] Capture 0 [0%%] [off]\n' "$_ch" "$_l" "$_o"
+      _i=$((_i + 1))
+    done ;;
+  set)
+    _v=$(printf '%s' "$_v" | tr -d '%')
+    case "$_v" in *,*) _nl=$_v ;; *) _nl=$(yes "$_v" | head -n "$_n" | paste -s -d , -) ;; esac
+    case "$_w" in
+      mute) _ns=$(yes off | head -n "$_n" | paste -s -d , -) ;;
+      unmute) _ns=$(yes on | head -n "$_n" | paste -s -d , -) ;;
+      *) _ns=$_st ;;
+    esac
+    grep -v "^$_c " "$_a" > "$_a.new"; echo "$_c $_nl $_ns" >> "$_a.new"; mv "$_a.new" "$_a"
+    printf 'amixer-set|%s|%s|%s\n' "$_c" "$_nl" "$_ns" >> "$_d/calls" ;;
+esac
+_EOF
+  cat > "$T_DIR/bin/logger" <<_EOF
+#!/bin/dash
+printf 'logger|%s\n' "\$*" >> "$T_DIR/calls"
+_EOF
+  chmod 755 "$T_DIR/bin/"*
+  printf '30|false\n' > "$T_DIR/mac"
+  printf 'Speaker 30 on\nPCM 50 on\nMaster 60 on\n' > "$T_DIR/alsa"
+  t_conf mac
+}
+
+# A config for one kind of machine: mac (Apple say, osascript) or linux
+# (flite, amixer). Every program key points at a stub or at nothing.
+t_conf() { # <mac|linux> [more lines]
+  _tk=$1; shift
+  if [ "$_tk" = "mac" ]; then
+    _ts="$T_DIR/bin/say"; _tf="$T_DIR/none"; _to="$T_DIR/bin/osascript"; _ta="$T_DIR/none"
+  else
+    _ts="$T_DIR/none"; _tf="$T_DIR/bin/flite"; _to="$T_DIR/none"; _ta="$T_DIR/bin/amixer"
+  fi
+  cat > "$T_DIR/conf" <<_EOF
+SAY_BIN="$_ts"
+FLITE_BIN="$_tf"
+OSASCRIPT_BIN="$_to"
+AMIXER_BIN="$_ta"
+LOGGER_BIN="$T_DIR/bin/logger"
+FLAG_FILE_Q="$T_DIR/QUIET"
+FLAG_FILE_S="$T_DIR/SILENT"
+LOCK_DIR="$T_DIR/lock"
+LOCK_WAIT_SECONDS="2"
+PAUSE_SECONDS="0"
+_EOF
+  for _tl in "$@"; do printf '%s\n' "$_tl" >> "$T_DIR/conf"; done
+}
+
+# The tool against the world, as a caller runs it: T_OUT, T_RC.
+t_say() { # [VAR=value...] <command...> -- leading VAR=value words go to env
+  T_OUT=$(env -u SAY_VOL -u SAY_PCM MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" \
+            "$@" 2>&1 < "${T_IN:-/dev/null}"); T_RC=$?
+}
+t_run() { t_say dash "$SELF" "$@"; }
+t_run_in() { # <STDIN> [args...]
+  printf '%s' "$1" > "$T_DIR/stdin"; shift
+  T_IN="$T_DIR/stdin" t_say dash "$SELF" "$@"
+}
+t_calls() { grep "^$1|" "$T_DIR/calls"; }
+
+t_mac_speaks_through_apple_say_with_the_text_on_stdin() {
+  t_run backup finished
+  t_eq "rc" 0 "$T_RC"
+  t_eq "Apple say got the text on stdin" "say|-f -|backup finished" "$(t_calls say | cut -d '|' -f 1-3)"
+}
+
+t_text_starting_with_a_dash_is_spoken_never_an_option() {
+  t_run -5 degrees -- -n
+  t_eq "rc" 0 "$T_RC"
+  t_eq "spoken as given, on stdin" "say|-f -|-5 degrees -n" "$(t_calls say | cut -d '|' -f 1-3)"
+}
+
+t_linux_speaks_through_flite_when_apple_say_is_absent() {
+  t_conf linux
+  t_run hello there
+  t_eq "rc" 0 "$T_RC"
+  t_eq "flite spoke it" "flite|-t hello there" "$(t_calls flite | cut -d '|' -f 1-2)"
+}
+
+t_no_speech_program_is_an_error_naming_both() {
+  t_conf linux 'FLITE_BIN="/nonexistent/flite"'
+  t_run hello
+  t_eq "rc" 1 "$T_RC"
+  t_has "names SAY_BIN" "SAY_BIN" "$T_OUT"
+  t_has "names FLITE_BIN" "FLITE_BIN '/nonexistent/flite'" "$T_OUT"
+}
+
+t_mac_volume_is_set_while_speaking_and_put_back_after() {
+  t_run -V --volume 70 hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "70 while speaking" "mac=70|false" "$(t_calls say)"
+  t_eq "the volume before, back after" "30|false" "$(cat "$T_DIR/mac")"
+  t_has "-V shows the set" " >>> $T_DIR/bin/osascript -e set volume output volume 70 without output muted" "$T_OUT"
+  t_has "-V shows the restore" " >>> $T_DIR/bin/osascript -e set volume output volume 30 without output muted" "$T_OUT"
+}
+
+t_mac_config_volume_with_its_percent_sign_is_used() {
+  t_conf mac 'CHANGE_VOLUME_TO="45%"'
+  t_run hi
+  t_has "45 while speaking" "mac=45|false" "$(t_calls say)"
+}
+
+t_mac_muted_speaks_nothing_unless_force() {
+  printf '30|true\n' > "$T_DIR/mac"
+  t_run hi
+  t_eq "rc muted" 0 "$T_RC"
+  t_eq "nothing spoken while muted" "" "$(t_calls say)"
+  t_eq "the mute untouched" "30|true" "$(cat "$T_DIR/mac")"
+  t_run -f -v 50 hi
+  t_has "--force: unmuted at 50 while speaking" "mac=50|false" "$(t_calls say)"
+  t_eq "--force: muted again after" "30|true" "$(cat "$T_DIR/mac")"
+}
+
+t_force_without_a_level_keeps_the_volume_and_unmutes() {
+  t_conf mac 'CHANGE_VOLUME_TO=""'
+  printf '25|true\n' > "$T_DIR/mac"
+  t_run -f hi
+  t_has "unmuted at its own 25" "mac=25|false" "$(t_calls say)"
+  t_eq "muted again after" "25|true" "$(cat "$T_DIR/mac")"
+}
+
+t_no_volume_touches_no_mixer() {
+  t_run -n -v 90 hi
+  t_eq "rc" 0 "$T_RC"
+  t_eq "no set" "" "$(t_calls osascript-set)"
+  t_has "spoken at 30" "mac=30|false" "$(t_calls say)"
+}
+
+t_mac_output_without_a_volume_is_left_alone() {
+  printf 'missing value|missing value\n' > "$T_DIR/mac"
+  t_run -V -v 70 hi
+  t_eq "rc" 0 "$T_RC"
+  t_eq "no set" "" "$(t_calls osascript-set)"
+  t_has "spoken" "say|-f -|hi" "$(t_calls say)"
+  t_has "-V says why" "has no level" "$T_OUT"
+}
+
+t_linux_amixer_sets_main_and_pcm_and_puts_both_back() {
+  t_conf linux
+  t_run --volume 65 hi
+  t_eq "rc" 0 "$T_RC"
+  _tc=$(t_calls flite)
+  t_has "Speaker 65 while speaking" "Speaker 65 on" "$_tc"
+  t_has "PCM 100 with --volume" "PCM 100 on" "$_tc"
+  t_has "Speaker back" "Speaker 30 on" "$(cat "$T_DIR/alsa")"
+  t_has "PCM back" "PCM 50 on" "$(cat "$T_DIR/alsa")"
+}
+
+t_linux_force_sets_the_force_control_and_puts_it_back() {
+  t_conf linux
+  printf 'Speaker 30 off\nPCM 50 on\nMaster 60 off\n' > "$T_DIR/alsa"
+  t_run --force hi
+  _tc=$(t_calls flite)
+  t_has "Speaker unmuted at 80" "Speaker 80 on" "$_tc"
+  t_has "Master at 100, on" "Master 100 on" "$_tc"
+  t_has "Master back" "Master 60 off" "$(cat "$T_DIR/alsa")"
+  t_has "Speaker back" "Speaker 30 off" "$(cat "$T_DIR/alsa")"
+}
+
+t_linux_missing_control_still_speaks() {
+  t_conf linux 'OUTPUT_AUDIO_CONTROL="Headphone"'
+  t_run -V hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "spoken" "flite|-t hi" "$(t_calls flite)"
+  t_has "-V names it" "'Headphone'" "$T_OUT"
+}
+
+t_no_mixer_speaks_and_says_so_under_V() {
+  t_conf linux 'AMIXER_BIN="/nonexistent/amixer"'
+  t_run -V hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "spoken" "flite|-t hi" "$(t_calls flite)"
+  t_has "-V says no volume program" "no program to set it" "$T_OUT"
+}
+
+t_volume_option_beats_SAY_VOL_beats_the_config() {
+  t_say SAY_VOL=55 dash "$SELF" hi
+  t_has "SAY_VOL over the config" "mac=55|" "$(t_calls say | tail -n 1)"
+  t_say SAY_VOL=55 dash "$SELF" -v 35 hi
+  t_has "--volume over SAY_VOL" "mac=35|" "$(t_calls say | tail -n 1)"
+}
+
+t_SAY_PCM_sets_alsa_pcm_over_volumes_100() {
+  t_conf linux
+  t_say SAY_PCM=40 dash "$SELF" -v 70 hi
+  t_has "PCM 40 while speaking" "PCM 40 on" "$(t_calls flite)"
+}
+
+t_a_volume_over_100_or_a_word_is_refused() {
+  t_say SAY_VOL=150 dash "$SELF" hi
+  t_eq "SAY_VOL 150: rc" 1 "$T_RC"
+  t_has "names SAY_VOL" "SAY_VOL '150' is over 100%" "$T_OUT"
+  t_run -v 101 hi
+  t_eq "-v 101: rc" 2 "$T_RC"
+  t_eq "nothing spoken" "" "$(t_calls say)"
+}
+
+t_dash_v_with_a_word_points_at_apples_voice_option() {
+  t_run -v Anna hello
+  t_eq "rc" 2 "$T_RC"
+  t_has "Apple's -v is the voice" "/usr/bin/say -v" "$T_OUT"
+  t_eq "nothing spoken" "" "$(t_calls say)"
+}
+
+t_quiet_flag_file_says_and_logs_nothing() {
+  : > "$T_DIR/QUIET"
+  t_run hi
+  t_eq "rc" 0 "$T_RC"
+  t_eq "no call at all" "" "$(cat "$T_DIR/calls")"
+}
+
+t_silent_flag_file_prints_and_logs_but_speaks_not() {
+  : > "$T_DIR/SILENT"
+  t_run hi there
+  t_eq "rc" 0 "$T_RC"
+  t_eq "printed" "hi there" "$T_OUT"
+  t_eq "logged" "logger|-t say -- hi there" "$(t_calls logger)"
+  t_eq "not spoken" "" "$(t_calls say)"
+}
+
+t_every_text_is_logged_with_the_tag_say() {
+  t_run_in 'one
+two
+' --from-stdin first
+  t_eq "rc" 0 "$T_RC"
+  t_eq "three logged" "logger|-t say -- first
+logger|-t say -- one
+logger|-t say -- two" "$(t_calls logger)"
+  t_eq "three spoken, in order" "first,one,two," "$(t_calls say | cut -d '|' -f 3 | tr '\n' ',')"
+}
+
+t_filter_from_speaks_the_senders_name() {
+  for _tf in '"Jane Doe" <jane@example.org>|Jane Doe' 'Jane Doe <jane@example.org>|Jane Doe' \
+             'jane@example.org (Jane Doe)|Jane Doe' '<jane.doe@example.org>|jane.doe' \
+             'jane@example.org|jane' '=?iso-8859-1?Q?J=E4ne?= <jane@example.org>|jane'; do
+    : > "$T_DIR/calls"
+    t_run_in "Subject: x
+From: ${_tf%|*}
+From: other@example.org
+" --filter-from
+    t_eq "From: ${_tf%|*}" "You've got mail from: ${_tf#*|}" "$(t_calls say | cut -d '|' -f 3)"
+  done
+}
+
+t_filter_say_speaks_only_say_lines_after_the_sender() {
+  t_run_in 'From: Jane <j@example.org>
+Hello
+  SAY: the build is green
+other line
+' --filter-from --filter-say
+  t_eq "spoken" "You've got mail from: Jane,And he or she says:,the build is green," \
+    "$(t_calls say | cut -d '|' -f 3 | tr '\n' ',')"
+}
+
+t_a_stale_lock_is_taken_over_a_live_one_waited_for() {
+  sh -c 'exit 0' & _td=$!; wait "$_td"
+  mkdir "$T_DIR/lock"; echo "$_td" > "$T_DIR/lock/pid"
+  t_run hi
+  t_eq "stale: rc" 0 "$T_RC"
+  t_has "stale: spoken" "say|-f -|hi" "$(t_calls say)"
+  if [ -d "$T_DIR/lock" ]; then t_fail "the lock is left after the run"; else t_pass; fi
+  sleep 30 & _tp=$!
+  mkdir "$T_DIR/lock"; echo "$_tp" > "$T_DIR/lock/pid"
+  : > "$T_DIR/calls"
+  t_run hi
+  kill "$_tp" 2>/dev/null
+  t_eq "live: rc" 1 "$T_RC"
+  t_has "live: names the other" "(pid $_tp) has held" "$T_OUT"
+  t_eq "live: nothing spoken" "" "$(t_calls say)"
+  t_eq "live: its lock is not taken" "$_tp" "$(cat "$T_DIR/lock/pid")"
+}
+
+t_two_runs_never_speak_at_once() {
+  t_conf mac 'LOCK_WAIT_SECONDS="60"'
+  T_SAY_SLEEP=1 MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" first > /dev/null 2>&1 &
+  _tp=$!
+  _tw=0
+  while [ ! -d "$T_DIR/lock" ] && [ "$_tw" -lt 600 ]; do sleep 0.1; _tw=$((_tw + 1)); done
+  t_run second
+  wait "$_tp"
+  t_eq "the second after the first's end" "first,second," "$(t_calls say | cut -d '|' -f 3 | tr '\n' ',')"
+}
+
+t_speech_failure_puts_the_volume_back_and_fails() {
+  t_say T_SAY_RC=3 dash "$SELF" -v 80 hi
+  t_eq "rc" 1 "$T_RC"
+  t_has "the error" "apple could not speak it [rc 3]" "$T_OUT"
+  t_eq "volume back" "30|false" "$(cat "$T_DIR/mac")"
+  if [ -d "$T_DIR/lock" ]; then t_fail "the lock is left"; else t_pass; fi
+}
+
+t_ctrl_c_while_speaking_puts_the_volume_back_with_130() {
+  # a real SIGINT to the run's process group, as a terminal's Ctrl-C sends:
+  # perl starts it with SIGINT at its default (a background job of a script
+  # has it ignored) in a group of its own
+  T_SAY_SLEEP=20 MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" \
+    perl -e '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec @ARGV or die' dash "$SELF" -v 90 hi > "$T_DIR/out" 2>&1 &
+  _tp=$!
+  _tw=0
+  while ! grep -q '^say|' "$T_DIR/calls" && [ "$_tw" -lt 600 ]; do sleep 0.1; _tw=$((_tw + 1)); done
+  t_has "speaking at 90" "mac=90|false" "$(t_calls say)"
+  /bin/kill -INT -- "-$_tp"
+  wait "$_tp"; T_RC=$?
+  t_eq "rc" 130 "$T_RC"
+  t_has "one line" "interrupted -- the volume is back" "$(cat "$T_DIR/out")"
+  t_eq "volume back" "30|false" "$(cat "$T_DIR/mac")"
+  if [ -d "$T_DIR/lock" ]; then t_fail "the lock is left"; else t_pass; fi
+}
+
+t_a_level_with_leading_zeros_is_decimal() {
+  t_say SAY_VOL=010 dash "$SELF" hi
+  t_eq "SAY_VOL=010: rc" 0 "$T_RC"
+  t_has "SAY_VOL=010 is 10, not octal 8" "mac=10|" "$(t_calls say | tail -n 1)"
+  t_conf mac 'CHANGE_VOLUME_TO="09%"'
+  t_run hi
+  t_eq "CHANGE_VOLUME_TO=09%: rc" 0 "$T_RC"
+  t_has "09% is 9" "mac=9|" "$(t_calls say | tail -n 1)"
+}
+
+t_volume_option_takes_a_percent_sign() {
+  t_run -v 50% hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "50% is 50" "mac=50|" "$(t_calls say)"
+}
+
+t_linux_stereo_control_is_put_back_per_channel() {
+  t_conf linux
+  printf 'Speaker 60,45 on,off\nPCM 50 on\nMaster 60 on\n' > "$T_DIR/alsa"
+  t_run -v 70 hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "70 on both channels while speaking, the switches as they were" "Speaker 70,70 on,off" "$(t_calls flite)"
+  t_has "each channel back to its own level and switch" "Speaker 60,45 on,off" "$(cat "$T_DIR/alsa")"
+}
+
+t_stdin_run_lets_go_of_the_lock_while_it_waits() {
+  t_conf mac 'LOCK_WAIT_SECONDS="60"'
+  ( printf 'first\n'; while [ ! -e "$T_DIR/go" ]; do sleep 0.1; done; printf 'later\n' ) | MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" \
+    dash "$SELF" --from-stdin > /dev/null 2>&1 &
+  _tp=$!
+  _tw=0
+  while ! grep -q '^say|-f -|first|' "$T_DIR/calls" && [ "$_tw" -lt 600 ]; do sleep 0.1; _tw=$((_tw + 1)); done
+  t_run meanwhile
+  : > "$T_DIR/go"
+  wait "$_tp"
+  t_eq "spoken while the other waited for its input" "first,meanwhile,later," "$(t_calls say | cut -d '|' -f 3 | tr '\n' ',')"
+}
+
+t_silent_run_needs_no_speech_program() {
+  t_conf linux 'FLITE_BIN="/nonexistent/flite"'
+  : > "$T_DIR/SILENT"
+  t_say SAY_VOL=bad dash "$SELF" hi there
+  t_eq "rc" 0 "$T_RC"
+  t_eq "printed" "hi there" "$T_OUT"
+  t_eq "logged" "logger|-t say -- hi there" "$(t_calls logger)"
+}
+
+t_force_and_volume_win_over_a_config_without_volume_changes() {
+  t_conf mac 'VOLUME_CHANGES=""'
+  printf '30|true\n' > "$T_DIR/mac"
+  t_run -f hi
+  t_has "-f: unmuted while speaking" "mac=30|false" "$(t_calls say)"
+  t_eq "-f: muted again after" "30|true" "$(cat "$T_DIR/mac")"
+  printf '30|false\n' > "$T_DIR/mac"; : > "$T_DIR/calls"
+  t_run -v 60 hi
+  t_has "-v: 60 while speaking" "mac=60|false" "$(t_calls say)"
+  : > "$T_DIR/calls"
+  t_run hi
+  t_eq "neither: no volume set" "" "$(t_calls osascript-set)"
+}
+
+t_MY_SAY_CONFIG_naming_no_file_falls_through_to_the_search() {
+  T_OUT=$(env -u SAY_VOL MY_SAY_CONFIG="$T_DIR/nonexistent.conf" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" -V --config "$T_DIR/conf" hi 2>&1); T_RC=$?
+  t_eq "rc" 0 "$T_RC"
+  t_has "--config read" "config: $T_DIR/conf" "$T_OUT"
+  T_OUT=$(env -u MY_SAY_CONFIG MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" --config "$T_DIR/nonexistent.conf" hi 2>&1); T_RC=$?
+  t_eq "--config naming no file: rc" 1 "$T_RC"
+}
+
+t_a_lock_with_no_pid_is_taken_over_after_a_second() {
+  mkdir "$T_DIR/lock"
+  t_run -V hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "taken over" "a run that wrote no pid -- taken over" "$T_OUT"
+  t_has "spoken" "say|-f -|hi" "$(t_calls say)"
+}
+
+t_a_stale_lock_is_left_alone_while_another_takes_it_over() {
+  sh -c 'exit 0' & _td=$!; wait "$_td"
+  mkdir "$T_DIR/lock" "$T_DIR/lock.takeover"; echo "$_td" > "$T_DIR/lock/pid"
+  t_run hi
+  t_eq "rc" 1 "$T_RC"
+  t_eq "the stale lock not removed under another's takeover" "$_td" "$(cat "$T_DIR/lock/pid" 2>/dev/null)"
+  t_eq "nothing spoken" "" "$(t_calls say)"
+}
+
+t_a_live_owner_ps_cannot_see_is_waited_for() {
+  # /proc with hidepid: ps lists no other user's process -- kill -0 still knows it
+  mkdir -p -- "$T_DIR/blind"
+  printf '#!/bin/dash\nexit 0\n' > "$T_DIR/blind/ps"; chmod 755 "$T_DIR/blind/ps"
+  sleep 30 & _tp=$!
+  mkdir "$T_DIR/lock"; echo "$_tp" > "$T_DIR/lock/pid"
+  t_say PATH="$T_DIR/blind:$PATH" dash "$SELF" hi
+  kill "$_tp" 2>/dev/null
+  t_eq "rc" 1 "$T_RC"
+  t_eq "its lock kept" "$_tp" "$(cat "$T_DIR/lock/pid" 2>/dev/null)"
+}
+
+t_a_closed_stdout_still_puts_the_volume_back() {
+  # SIGPIPE at its default, as a job or a terminal has it (the shell running
+  # the tests may have it ignored, and an ignored signal cannot be trapped)
+  MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" T_SAY_SLEEP=0.3 \
+    perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV or die' dash "$SELF" -V -v 70 hi 2>/dev/null | head -n 2 > /dev/null
+  t_has "set to 70 before stdout closed" "osascript-set|70|false" "$(t_calls osascript-set)"
+  t_eq "volume back" "30|false" "$(cat "$T_DIR/mac")"
+  if [ -d "$T_DIR/lock" ]; then t_fail "the lock is left"; else t_pass; fi
+}
+
+t_old_my_say_config_is_read_and_its_lines_never_beat_the_flags() {
+  # the lines of a config written for the script this tool replaces
+  t_conf mac 'DBG=1;' 'DBG=;' 'VRB=""; # 1 = yes' 'VOLUME_CHANGES=1;' 'CONF_DIR="/etc/default/";' \
+    'FLAG_READ_FROM_STDIN="";' 'OUTPUT_AUDIO_CONTROL="Speaker"' 'CHANGE_VOLUME_TO="80%";' 'DO_FORCE="";' 'TO_SAY="";'
+  t_run -V hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "-V stays on" " >>> " "$T_OUT"
+  t_has "-V on while the config loads" "config: $T_DIR/conf" "$T_OUT"
+  t_has "80 from its 80%" "mac=80|false" "$(t_calls say)"
+}
+
+t_no_config_uses_the_defaults() {
+  # the default flag file sits in the site's search dir: there, nothing is
+  # spoken -- so the real /usr/bin/say the defaults name is never run
+  mkdir -p -- "$T_DIR/farm" "$T_DIR/home"
+  printf 'CONFIG_SEARCH_DIR="%s"\n' "$T_DIR/farm" > "$T_DIR/site/site.conf"
+  : > "$T_DIR/farm/my-say.QUIET"
+  T_OUT=$(env -u MY_SAY_CONFIG HOME="$T_DIR/home" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" -V hi 2>&1); T_RC=$?
+  t_eq "rc" 0 "$T_RC"
+  t_has "said under -V" "no config found: the defaults" "$T_OUT"
+  t_has "the default flag file, from the defaults" "nothing said: $T_DIR/farm/my-say.QUIET is there" "$T_OUT"
+}
+
+t_farm_config_reads_its_GLOBAL_twin_first() {
+  mkdir -p -- "$T_DIR/farm" "$T_DIR/home"
+  printf 'CONFIG_SEARCH_DIR="%s"\n' "$T_DIR/farm" > "$T_DIR/site/site.conf"
+  cp "$T_DIR/conf" "$T_DIR/farm/my-say"
+  echo 'CHANGE_VOLUME_TO="40"' >> "$T_DIR/farm/my-say"
+  printf 'CHANGE_VOLUME_TO="20"\nSAY_BIN="/usr/bin/say"\n' > "$T_DIR/farm/my-say.GLOBAL"
+  T_OUT=$(env -u MY_SAY_CONFIG HOME="$T_DIR/home" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" -V hi 2>&1); T_RC=$?
+  t_eq "rc" 0 "$T_RC"
+  t_has "both read, in order" "config: $T_DIR/farm/my-say.GLOBAL + $T_DIR/farm/my-say" "$T_OUT"
+  t_has "the local one wins" "mac=40|" "$(t_calls say)"
+}
+
+t_default_flag_files_sit_in_the_sites_search_dir() {
+  printf 'CONFIG_SEARCH_DIR="/x/default"\n' > "$T_DIR/site/site.conf"
+  T_OUT=$(MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" --create-config 2>&1)
+  t_has "QUIET" 'FLAG_FILE_Q="/x/default/my-say.QUIET"' "$T_OUT"
+  T_OUT=$(MY_SAY_SITE_CONF="$T_DIR/site/none" dash "$SELF" --create-config 2>&1)
+  t_has "no site: /etc" 'FLAG_FILE_S="/etc/my-say.SILENT"' "$T_OUT"
+}
+
+t_site_conf_that_cannot_be_read_is_an_error() {
+  mkdir -p -- "$T_DIR/closed"; printf 'CONFIG_SEARCH_DIR="/x"\n' > "$T_DIR/closed/site.conf"; chmod 000 "$T_DIR/closed"
+  T_OUT=$(MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/closed/site.conf" dash "$SELF" hi 2>&1); T_RC=$?
+  chmod 755 "$T_DIR/closed"
+  t_eq "behind a closed folder: rc" 1 "$T_RC"
+  t_has "behind a closed folder: why" "cannot tell whether" "$T_OUT"
+  ln -s "$T_DIR/nowhere" "$T_DIR/site/dangling"
+  T_OUT=$(MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/site/dangling" dash "$SELF" hi 2>&1); T_RC=$?
+  t_eq "a link to nothing: rc" 1 "$T_RC"
+  t_has "a link to nothing: why" "a link to nothing" "$T_OUT"
+  mkdir -p -- "$T_DIR/tcc"
+  # shellcheck disable=SC2016  # the stub's own $3
+  printf '#!/bin/dash\necho "ls: $3: Operation not permitted" 1>&2; exit 1\n' > "$T_DIR/tcc/ls"; chmod 755 "$T_DIR/tcc/ls"
+  T_OUT=$(PATH="$T_DIR/tcc:$PATH" MY_SAY_CONFIG="$T_DIR/conf" MY_SAY_SITE_CONF="$T_DIR/site/refused.conf" dash "$SELF" hi 2>&1); T_RC=$?
+  t_eq "refused by the system: rc" 1 "$T_RC"
+  t_has "refused by the system: why" "the system says: Operation not permitted" "$T_OUT"
+  t_eq "nothing spoken" "" "$(t_calls say)"
+}
+
+t_create_config_never_overwrites() {
+  T_OUT=$(dash "$SELF" --create-config "$T_DIR/new.conf" 2>&1); T_RC=$?
+  t_eq "written: rc" 0 "$T_RC"
+  t_has "written" 'SAY_BIN="/usr/bin/say"' "$(cat "$T_DIR/new.conf")"
+  echo keep > "$T_DIR/old.conf"
+  T_OUT=$(dash "$SELF" --create-config "$T_DIR/old.conf" 2>&1); T_RC=$?
+  t_eq "existing: rc" 1 "$T_RC"
+  t_eq "existing: kept" "keep" "$(cat "$T_DIR/old.conf")"
+}
+
+t_no_text_is_a_wrong_call() {
+  t_run
+  t_eq "rc" 2 "$T_RC"
+  t_has "usage" "usage: " "$T_OUT"
+}
+
+t_help_names_every_option_the_parser_takes() {
+  _th=$(dash "$SELF" -h 2>&1)
+  for _to in $(sed -n -E 's/^    (-[-a-zA-Z|=*]+)\)$/\1/p' "$SELF" | tr '|' ' '); do
+    _to=${_to%%=*}
+    [ "$_to" = "--" ] && continue
+    t_has "--help names $_to" "$_to" "$_th"
+  done
+}
+
+t_err_codes_unique_in_order_without_gaps() {
+  _te=$(sed -n -E 's/.*err ([0-9]{3}) .*/\1/p' "$SELF" | tr '\n' ' ')
+  _tx=$(awk -v n="$(printf '%s\n' "$_te" | wc -w)" 'BEGIN { for (i = 1; i <= n; i++) printf "%03d ", i }')
+  t_eq "err codes 001.. in file order" "$_tx" "$_te"
+}
+
+run_tests() { # [FILTER] -- TAP-style: "1..N" first, then "ok K - name" / "not ok K - name" per test
+  T_ALL="t_mac_speaks_through_apple_say_with_the_text_on_stdin t_text_starting_with_a_dash_is_spoken_never_an_option
+    t_linux_speaks_through_flite_when_apple_say_is_absent t_no_speech_program_is_an_error_naming_both
+    t_mac_volume_is_set_while_speaking_and_put_back_after t_mac_config_volume_with_its_percent_sign_is_used
+    t_mac_muted_speaks_nothing_unless_force t_force_without_a_level_keeps_the_volume_and_unmutes
+    t_no_volume_touches_no_mixer t_mac_output_without_a_volume_is_left_alone
+    t_linux_amixer_sets_main_and_pcm_and_puts_both_back t_linux_force_sets_the_force_control_and_puts_it_back
+    t_linux_missing_control_still_speaks t_no_mixer_speaks_and_says_so_under_V
+    t_volume_option_beats_SAY_VOL_beats_the_config t_SAY_PCM_sets_alsa_pcm_over_volumes_100
+    t_a_volume_over_100_or_a_word_is_refused t_dash_v_with_a_word_points_at_apples_voice_option
+    t_quiet_flag_file_says_and_logs_nothing t_silent_flag_file_prints_and_logs_but_speaks_not
+    t_every_text_is_logged_with_the_tag_say t_filter_from_speaks_the_senders_name
+    t_filter_say_speaks_only_say_lines_after_the_sender
+    t_a_stale_lock_is_taken_over_a_live_one_waited_for t_two_runs_never_speak_at_once
+    t_speech_failure_puts_the_volume_back_and_fails t_ctrl_c_while_speaking_puts_the_volume_back_with_130
+    t_old_my_say_config_is_read_and_its_lines_never_beat_the_flags t_no_config_uses_the_defaults
+    t_farm_config_reads_its_GLOBAL_twin_first t_default_flag_files_sit_in_the_sites_search_dir
+    t_site_conf_that_cannot_be_read_is_an_error t_create_config_never_overwrites
+    t_a_level_with_leading_zeros_is_decimal t_volume_option_takes_a_percent_sign t_linux_stereo_control_is_put_back_per_channel
+    t_stdin_run_lets_go_of_the_lock_while_it_waits t_silent_run_needs_no_speech_program
+    t_force_and_volume_win_over_a_config_without_volume_changes t_MY_SAY_CONFIG_naming_no_file_falls_through_to_the_search
+    t_a_lock_with_no_pid_is_taken_over_after_a_second t_a_stale_lock_is_left_alone_while_another_takes_it_over
+    t_a_live_owner_ps_cannot_see_is_waited_for t_a_closed_stdout_still_puts_the_volume_back
+    t_no_text_is_a_wrong_call t_help_names_every_option_the_parser_takes t_err_codes_unique_in_order_without_gaps"
+  SELF=$(self_path)
+  # every test function is in the run list, and the list names only those
+  _rt_def=$(sed -n -E 's/^(t_[a-zA-Z0-9_]+)\(\) \{$/\1/p' "$SELF" | grep -v -x -E 't_(fail|pass|eq|has|world|conf|say|run|run_in|calls)' | sort)
+  # shellcheck disable=SC2086  # the run list is split into its names
+  _rt_lst=$(printf '%s\n' $T_ALL | sort)
+  if [ "$_rt_def" != "$_rt_lst" ]; then
+    echo "not ok - the run list and the t_ functions differ: defined '$(printf '%s ' "$_rt_def" | tr '\n' ' ')', listed '$(printf '%s ' "$_rt_lst" | tr '\n' ' ')'"
+    return 1
+  fi
+  # Independent tests, dealt round-robin into parallel blocks; each keeps
+  # its number from the list; a TAP line is one write.
+  _rt_tb=$(mktemp -d "${TMPDIR:-/tmp}/my-say-tests.XXXXXX") || exit 1
+  _rt_k=0
+  for T_NAME in $T_ALL; do
+    case "$T_NAME" in *"$1"*) _rt_k=$((_rt_k + 1)); printf '%s %s\n' "$_rt_k" "$T_NAME" >> "$_rt_tb/selected" ;; esac
+  done
+  _rt_n=$_rt_k
+  echo "1..$_rt_n"
+  _rt_b=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null) || _rt_b=1
+  [ "$_rt_b" -le "$_rt_n" ] || _rt_b=$_rt_n
+  [ "$_rt_b" -ge 1 ] || _rt_b=1
+  _rt_i=0
+  while [ "$_rt_i" -lt "$_rt_b" ]; do
+    (
+      while read -r _rt_k T_NAME; do
+        [ $(((_rt_k - 1) % _rt_b)) = "$_rt_i" ] || continue
+        _rt_bad=$T_BAD
+        { t_world; "$T_NAME"; } >> "$_rt_tb/detail.$_rt_i" 2>&1
+        rm -rf "$T_DIR"
+        if [ "$T_BAD" = "$_rt_bad" ]; then _rt_r="ok"; else _rt_r="not ok"; fi
+        echo "$_rt_r $_rt_k - $T_NAME"
+        echo "$_rt_k $_rt_r" >> "$_rt_tb/result.$_rt_i"
+        echo "$T_OK $T_BAD" > "$_rt_tb/count.$_rt_i"
+      done < "$_rt_tb/selected"
+    ) &
+    _rt_i=$((_rt_i + 1))
+  done
+  wait
+  cat "$_rt_tb"/detail.* 2>/dev/null
+  cat "$_rt_tb"/result.* 2>/dev/null | cut -d ' ' -f 1 | sort -n > "$_rt_tb/done"
+  while read -r _rt_k T_NAME; do
+    grep -qx "$_rt_k" "$_rt_tb/done" && continue
+    echo "not ok $_rt_k - $T_NAME (its block ended before it)"; T_BAD=$((T_BAD + 1))
+  done < "$_rt_tb/selected"
+  for _rt_c in "$_rt_tb"/count.*; do
+    [ -f "$_rt_c" ] || continue
+    read -r _rt_o _rt_f < "$_rt_c"; T_OK=$((T_OK + _rt_o)); T_BAD=$((T_BAD + _rt_f))
+  done
+  rm -rf "$_rt_tb"
+  if [ "$T_BAD" = "0" ]; then
+    echo "tests: $T_OK checks passed -- $_rt_n test(s) in $_rt_b block(s)"
+  else
+    echo "tests: $T_OK checks passed, $T_BAD FAILED -- $_rt_n test(s) in $_rt_b block(s)"
+  fi
+  [ "$T_BAD" = "0" ]
+}
+
+############################################################## main
+
+# The tests point the site file elsewhere; nothing else does.
+[ -z "$MY_SAY_SITE_CONF" ] || SITE_CONF=$MY_SAY_SITE_CONF
+
+_n=$#
+while [ "$_n" -gt 0 ]; do
+  _a=$1; shift; _n=$((_n - 1))
+  case "$_a" in
+    -h|--help)
+        usage; exit 0 ;;
+    --version)
+        version; exit 0 ;;
+    --run-tests)
+        run_tests "${1:-}"; exit $? ;;
+    --create-config)
+        create_config "${1:-}"; exit 0 ;;
+    --create-config=*)
+        create_config "${_a#*=}"; exit 0 ;;
+    --config)
+        [ "$_n" -gt 0 ] || { usage 1>&2; exit 2; }
+        CONFIG_ARG=$1; shift; _n=$((_n - 1)) ;;
+    --config=*)
+        CONFIG_ARG=${_a#*=} ;;
+    -V|--verbose)
+        VRB=1 ;;
+    -D|--debug)
+        DBG=1 ;;
+    -n|--no-volume)
+        NO_VOLUME=1 ;;
+    -f|--force)
+        FORCE=1 ;;
+    --from-stdin)
+        FROM_STDIN=1 ;;
+    --filter-say)
+        FILTER_SAY=1 ;;
+    --filter-from)
+        FILTER_FROM=1 ;;
+    -v|--volume)
+        case "${1:-}" in
+          [0-9]|[0-9][0-9]|100|[0-9]%|[0-9][0-9]%|100%) VOLUME_ARG=$1; shift; _n=$((_n - 1)) ;;
+          [0-9]*) printf '%s: %s %s -- a volume is 0-100\n' "$US" "$_a" "$1" 1>&2; exit 2 ;;
+          *) printf "%s: %s takes a volume in percent here (%s -v 40 'text'); a voice is Apple's own option: /usr/bin/say -v <VOICE>\n" "$US" "$_a" "$US" 1>&2
+             exit 2 ;;
+        esac ;;
+    --)
+        while [ "$_n" -gt 0 ]; do TEXT="${TEXT:+$TEXT }$1"; shift; _n=$((_n - 1)); done ;;
+    *)
+        TEXT="${TEXT:+$TEXT }$_a" ;;
+  esac
+done
+[ "$DBG" = "1" ] && VRB=1
+
+if [ -z "$TEXT" ] && [ "$FROM_STDIN$FILTER_SAY$FILTER_FROM" = "000" ]; then
+  usage 1>&2; exit 2
+fi
+
+load_config
+[ -e "$FLAG_FILE_Q" ] && { vrb "nothing said: $FLAG_FILE_Q is there"; exit 0; }
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/my-say.XXXXXX") || err 017 "mktemp failed"
+trap 'cleanup' EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
+trap 'cleanup 129' HUP
+trap 'cleanup 141' PIPE
+
+say_one "$TEXT"
+[ "$FROM_STDIN$FILTER_SAY$FILTER_FROM" = "000" ] || read_stdin
+exit 0
