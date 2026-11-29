@@ -81,17 +81,21 @@ Speaks <TEXT> aloud. Every word that is not an option below is spoken,
                           speaking, muted again after (ALSA: also sets
                           FORCE_AUDIO_CONTROL to FORCED_MASTER_VOLUME)
       --from-stdin        then speak each line read from stdin
-      --filter-say        then speak each stdin line 'SAY: <words>', the words
+      --filter-say        then speak each stdin line 'SAY: <words>', the
+                          words; once --filter-from spoke a sender, "And he
+                          or she says:" before each
       --filter-from       then speak the sender's name of the first 'From: '
                           line on stdin: "You've got mail from: <name>"
   -V, --verbose           each command before it runs, and what was decided
   -D, --debug             -V, plus diagnostics on stderr
   -h, --help              this text
       --version           version and build id
-      --config <FILE>     this config file only
+      --config <FILE>     this config file, not a searched one (a file
+                          \$MY_SAY_CONFIG names is read instead of it)
       --create-config [<FILE>]  print the default config, or write it to a
                           new FILE (an existing one is never overwritten)
-      --run-tests [<FILTER>]    the built-in tests (stubs: nothing is spoken)
+      --run-tests [<FILTER>]    the built-in tests (stubs: nothing is
+                          spoken); they need perl and /bin/kill
 
 Programs, chosen by what is there (config keys):
   speech  SAY_BIN (Apple, /usr/bin/say), else FLITE_BIN (/usr/bin/flite)
@@ -107,14 +111,22 @@ Flag files: FLAG_FILE_Q there -> nothing at all; FLAG_FILE_S there -> the
 text is printed and logged, not spoken. Every text spoken or printed is
 logged to syslog with the tag 'say' (LOGGER_BIN).
 Two runs never speak at once: LOCK_DIR; a run waits up to
-LOCK_WAIT_SECONDS for the other, then fails.
+LOCK_WAIT_SECONDS for the other, then fails. A lock whose run is gone is
+taken over; one that cannot be removed is an error naming its owner.
 
 Environment: SAY_VOL (the volume, below --volume), SAY_PCM (ALSA's PCM
-level), MY_SAY_CONFIG (a config file, first in the search).
-Config search, first found: \$MY_SAY_CONFIG, --config, the site's
-CONFIG_SEARCH_DIR/my-say.conf then /my-say (its .GLOBAL twin read first),
-~/.my-say.conf, /etc/my-say.conf, /usr/local/etc/my-say.conf. None found:
+level, above --volume's 100%), MY_SAY_CONFIG (a config file, read instead
+of any other when it is there), MY_SAY_SITE_CONF (the site file to read
+instead of the one below).
+Config, the first of these that is there: the file \$MY_SAY_CONFIG names,
+--config's FILE, my-say.conf then my-say in the site's directory,
+~/.my-say.conf, /etc/my-say.conf, /usr/local/etc/my-say.conf. None there:
 the defaults ($US --create-config shows them), so nothing needs setting up.
+The site's directory: a site that keeps its tools' configs in one place
+names it in its site file, $SITE_CONF, with a line
+CONFIG_SEARCH_DIR="<DIR>"; without that file there is none. A config found
+there may have a twin beside it, <its name>.GLOBAL, for what several
+machines share: the twin is read first, so the config's own lines win.
 
 Exit: 0 spoken (or silenced as above), 1 an error, 2 a wrong call,
 128 + the signal when stopped (130 Ctrl-C, 143 TERM, 129 HUP, 141 PIPE).
@@ -174,7 +186,7 @@ read_site() {
   _rs_rc=0; site_absent "$SITE_CONF" || _rs_rc=$?
   [ "$_rs_rc" = 0 ] && return 0
   [ "$_rs_rc" = 2 ] && err 002 "cannot tell whether '$SITE_CONF' is there -- $_sa_m"
-  [ -r "$SITE_CONF" ] || err 003 "cannot read '$SITE_CONF' -- the site's directories for every tool; its group must include $(id -un)"
+  [ -r "$SITE_CONF" ] || err 003 "the site file '$SITE_CONF' is there, and $(id -un) cannot read it (it names the directory the site's configs are in; \$MY_SAY_SITE_CONF names another site file)"
   # shellcheck disable=SC1090  # the site file's path is a variable (tests point it elsewhere)
   . "$SITE_CONF" || err 004 "'$SITE_CONF' failed to load"
 }
@@ -186,7 +198,7 @@ config_search_paths() {
 
 read_config() { # <FILE>
   [ -r "$1" ] || err 005 "config '$1' is not readable"
-  # the old hand-made config sets VRB and DBG too: the flags given win
+  # a config that sets VRB or DBG never beats the flags given
   _rc_v=$VRB; _rc_d=$DBG
   # shellcheck disable=SC1090  # the config path is chosen at runtime
   . "$1" || err 006 "config '$1' failed to load"
@@ -194,8 +206,9 @@ read_config() { # <FILE>
   CONFIG_FILE="${CONFIG_FILE:+$CONFIG_FILE + }$1"
 }
 
-# The defaults, then the file found over them. In the site's farm the
-# global twin (<name>.GLOBAL) is read first and the file found wins.
+# The defaults, then the file found over them. A file found in the site's
+# directory may have a twin, <name>.GLOBAL, for what several machines share:
+# it is read first, so the file found wins.
 load_config() {
   read_site
   eval "$(default_config)" || err 007 "the built-in defaults failed to load"
@@ -203,7 +216,10 @@ load_config() {
   # first found: MY_SAY_CONFIG when its file is there, else --config (which
   # must be there), else the search
   _cf=$CONFIG_ARG
-  [ -n "$MY_SAY_CONFIG" ] && [ -e "$MY_SAY_CONFIG" ] && _cf=$MY_SAY_CONFIG
+  if [ -n "$MY_SAY_CONFIG" ] && [ -e "$MY_SAY_CONFIG" ]; then
+    [ -z "$CONFIG_ARG" ] || vrb "--config $CONFIG_ARG not read: \$MY_SAY_CONFIG names $MY_SAY_CONFIG, which is there"
+    _cf=$MY_SAY_CONFIG
+  fi
   if [ -n "$_cf" ]; then read_config "$_cf"; vrb "config: $CONFIG_FILE"; return 0; fi
   while IFS= read -r _p; do
     [ -f "$_p" ] && { _cf="$_p"; break; }
@@ -366,6 +382,12 @@ pid_alive() { # <PID>
   return 1
 }
 
+# The user a file belongs to, by name (stat's options differ per system).
+owner_of() { # <PATH>
+  # shellcheck disable=SC2012  # ls -ld of one path: its third field is the owner
+  ls -ld -- "$1" | awk '{ print $3 }'
+}
+
 # The lock: mkdir of LOCK_DIR, the owner's pid in it. A lock whose owner is
 # gone -- or that still has no pid a second after it was seen -- is taken
 # over, under LOCK_DIR.takeover and only while it still holds what was read,
@@ -378,7 +400,7 @@ lock_take() {
       if mkdir "$LOCK_DIR.takeover" 2>/dev/null; then
         if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$_lp" ]; then
           vrb "lock: $LOCK_DIR was left by ${_lp:+pid $_lp, which is gone}${_lp:-a run that wrote no pid} -- taken over"
-          rm -rf "$LOCK_DIR" 2>/dev/null || { rmdir "$LOCK_DIR.takeover"; err 013 "lock: $LOCK_DIR was left by ${_lp:+pid $_lp, which is gone}${_lp:-a run that wrote no pid}, and cannot be removed by $(id -un)"; }
+          rm -rf "$LOCK_DIR" 2>/dev/null || { rmdir "$LOCK_DIR.takeover"; err 013 "lock: $LOCK_DIR was left by ${_lp:+pid $_lp, which is gone}${_lp:-a run that wrote no pid}, and $(id -un) cannot remove it -- its owner ($(owner_of "$LOCK_DIR")) or root removes it: rm -r $LOCK_DIR"; }
         fi
         rmdir "$LOCK_DIR.takeover"
         continue
@@ -951,6 +973,64 @@ t_MY_SAY_CONFIG_naming_no_file_falls_through_to_the_search() {
   t_eq "--config naming no file: rc" 1 "$T_RC"
 }
 
+# The help and, in the source folder, the README: each one line, so a
+# phrase is found across a line break.
+t_docs() {
+  T_HELP=$(dash "$SELF" -h 2>&1 | tr '\n' ' ' | tr -s ' ')
+  T_README=""
+  [ ! -f "${SELF%/*}/README.md" ] || T_README=$(tr '\n' ' ' < "${SELF%/*}/README.md" | tr -s ' ')
+}
+
+t_MY_SAY_CONFIG_that_is_there_is_read_instead_of_config_and_help_says_so() {
+  cp "$T_DIR/conf" "$T_DIR/other.conf"
+  t_run -V --config "$T_DIR/other.conf" hi
+  t_eq "rc" 0 "$T_RC"
+  t_has "MY_SAY_CONFIG's file read" "    > config: $T_DIR/conf" "$T_OUT"
+  t_has "-V names the file not read" "--config $T_DIR/other.conf not read: \$MY_SAY_CONFIG names $T_DIR/conf, which is there" "$T_OUT"
+  t_docs
+  # shellcheck disable=SC2016  # the help's own words
+  t_has "help, at --config" '--config <FILE> this config file, not a searched one (a file $MY_SAY_CONFIG names is read instead of it)' "$T_HELP"
+}
+
+t_docs_name_what_filter_say_speaks_after_a_sender() {
+  t_run_in 'From: Jane <j@example.org>
+SAY: the build is green
+' --filter-from --filter-say
+  _td=$(t_calls say | cut -d '|' -f 3 | sed -n '2p')
+  t_eq "spoken before the words" "And he or she says:" "$_td"
+  t_docs
+  t_has "help" "\"$_td\"" "$T_HELP"
+  [ -z "$T_README" ] || t_has "README" "\"$_td\"" "$T_README"
+}
+
+t_docs_name_every_environment_variable_read() {
+  t_docs
+  for _te in SAY_VOL SAY_PCM $(grep -o -E '[$]MY_SAY_[A-Z_]+' "$SELF" | tr -d '$' | sort -u); do
+    t_has "help names $_te" "$_te" "$T_HELP"
+    [ -z "$T_README" ] || t_has "README names $_te" "$_te" "$T_README"
+  done
+  T_OUT=$(env -u MY_SAY_CONFIG HOME="$T_DIR" MY_SAY_SITE_CONF="$T_DIR/site/none" dash "$SELF" -h 2>&1)
+  t_has "help names the site file in effect" "$T_DIR/site/none" "$T_OUT"
+}
+
+t_a_stale_lock_that_cannot_be_removed_names_its_owner() {
+  sh -c 'exit 0' & _td=$!; wait "$_td"
+  mkdir "$T_DIR/lock"; echo "$_td" > "$T_DIR/lock/pid"; chmod 555 "$T_DIR/lock"
+  t_run hi
+  chmod 755 "$T_DIR/lock"
+  t_eq "rc" 1 "$T_RC"
+  t_has "who can remove it" "its owner ($(id -un)) or root removes it" "$T_OUT"
+  t_eq "nothing spoken" "" "$(t_calls say)"
+}
+
+t_tests_without_perl_say_what_they_need() {
+  mkdir -p -- "$T_DIR/noperl"
+  ln -s "$(command -v dash)" "$T_DIR/noperl/dash"
+  T_OUT=$(PATH="$T_DIR/noperl" dash "$SELF" --run-tests no_such_test 2>&1); T_RC=$?
+  t_eq "rc" 1 "$T_RC"
+  t_has "names both" "the tests need perl and /bin/kill" "$T_OUT"
+}
+
 t_a_lock_with_no_pid_is_taken_over_after_a_second() {
   mkdir "$T_DIR/lock"
   t_run -V hi
@@ -990,8 +1070,8 @@ t_a_closed_stdout_still_puts_the_volume_back() {
   if [ -d "$T_DIR/lock" ]; then t_fail "the lock is left"; else t_pass; fi
 }
 
-t_old_my_say_config_is_read_and_its_lines_never_beat_the_flags() {
-  # the lines of a config written for the script this tool replaces
+t_config_with_unknown_keys_is_read_and_its_VRB_and_DBG_never_beat_the_flags() {
+  # keys this tool does not know, lines ending in ';', and VRB and DBG set
   t_conf mac 'DBG=1;' 'DBG=;' 'VRB=""; # 1 = yes' 'VOLUME_CHANGES=1;' 'CONF_DIR="/etc/default/";' \
     'FLAG_READ_FROM_STDIN="";' 'OUTPUT_AUDIO_CONTROL="Speaker"' 'CHANGE_VOLUME_TO="80%";' 'DO_FORCE="";' 'TO_SAY="";'
   t_run -V hi
@@ -1004,24 +1084,24 @@ t_old_my_say_config_is_read_and_its_lines_never_beat_the_flags() {
 t_no_config_uses_the_defaults() {
   # the default flag file sits in the site's search dir: there, nothing is
   # spoken -- so the real /usr/bin/say the defaults name is never run
-  mkdir -p -- "$T_DIR/farm" "$T_DIR/home"
-  printf 'CONFIG_SEARCH_DIR="%s"\n' "$T_DIR/farm" > "$T_DIR/site/site.conf"
-  : > "$T_DIR/farm/my-say.QUIET"
+  mkdir -p -- "$T_DIR/sitedir" "$T_DIR/home"
+  printf 'CONFIG_SEARCH_DIR="%s"\n' "$T_DIR/sitedir" > "$T_DIR/site/site.conf"
+  : > "$T_DIR/sitedir/my-say.QUIET"
   T_OUT=$(env -u MY_SAY_CONFIG HOME="$T_DIR/home" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" -V hi 2>&1); T_RC=$?
   t_eq "rc" 0 "$T_RC"
   t_has "said under -V" "no config found: the defaults" "$T_OUT"
-  t_has "the default flag file, from the defaults" "nothing said: $T_DIR/farm/my-say.QUIET is there" "$T_OUT"
+  t_has "the default flag file, from the defaults" "nothing said: $T_DIR/sitedir/my-say.QUIET is there" "$T_OUT"
 }
 
-t_farm_config_reads_its_GLOBAL_twin_first() {
-  mkdir -p -- "$T_DIR/farm" "$T_DIR/home"
-  printf 'CONFIG_SEARCH_DIR="%s"\n' "$T_DIR/farm" > "$T_DIR/site/site.conf"
-  cp "$T_DIR/conf" "$T_DIR/farm/my-say"
-  echo 'CHANGE_VOLUME_TO="40"' >> "$T_DIR/farm/my-say"
-  printf 'CHANGE_VOLUME_TO="20"\nSAY_BIN="/usr/bin/say"\n' > "$T_DIR/farm/my-say.GLOBAL"
+t_site_dir_config_reads_its_GLOBAL_twin_first() {
+  mkdir -p -- "$T_DIR/sitedir" "$T_DIR/home"
+  printf 'CONFIG_SEARCH_DIR="%s"\n' "$T_DIR/sitedir" > "$T_DIR/site/site.conf"
+  cp "$T_DIR/conf" "$T_DIR/sitedir/my-say"
+  echo 'CHANGE_VOLUME_TO="40"' >> "$T_DIR/sitedir/my-say"
+  printf 'CHANGE_VOLUME_TO="20"\nSAY_BIN="/usr/bin/say"\n' > "$T_DIR/sitedir/my-say.GLOBAL"
   T_OUT=$(env -u MY_SAY_CONFIG HOME="$T_DIR/home" MY_SAY_SITE_CONF="$T_DIR/site/site.conf" dash "$SELF" -V hi 2>&1); T_RC=$?
   t_eq "rc" 0 "$T_RC"
-  t_has "both read, in order" "config: $T_DIR/farm/my-say.GLOBAL + $T_DIR/farm/my-say" "$T_OUT"
+  t_has "both read, in order" "config: $T_DIR/sitedir/my-say.GLOBAL + $T_DIR/sitedir/my-say" "$T_OUT"
   t_has "the local one wins" "mac=40|" "$(t_calls say)"
 }
 
@@ -1084,6 +1164,11 @@ t_err_codes_unique_in_order_without_gaps() {
 }
 
 run_tests() { # [FILTER] -- TAP-style: "1..N" first, then "ok K - name" / "not ok K - name" per test
+  # perl starts a run with a signal at its default, /bin/kill signals a group
+  if ! command -v perl > /dev/null 2>&1 || [ ! -x /bin/kill ]; then
+    echo "not ok - the tests need perl and /bin/kill"
+    return 1
+  fi
   T_ALL="t_mac_speaks_through_apple_say_with_the_text_on_stdin t_text_starting_with_a_dash_is_spoken_never_an_option
     t_linux_speaks_through_flite_when_apple_say_is_absent t_no_speech_program_is_an_error_naming_both
     t_mac_volume_is_set_while_speaking_and_put_back_after t_mac_config_volume_with_its_percent_sign_is_used
@@ -1098,18 +1183,21 @@ run_tests() { # [FILTER] -- TAP-style: "1..N" first, then "ok K - name" / "not o
     t_filter_say_speaks_only_say_lines_after_the_sender
     t_a_stale_lock_is_taken_over_a_live_one_waited_for t_two_runs_never_speak_at_once
     t_speech_failure_puts_the_volume_back_and_fails t_ctrl_c_while_speaking_puts_the_volume_back_with_130
-    t_old_my_say_config_is_read_and_its_lines_never_beat_the_flags t_no_config_uses_the_defaults
-    t_farm_config_reads_its_GLOBAL_twin_first t_default_flag_files_sit_in_the_sites_search_dir
+    t_config_with_unknown_keys_is_read_and_its_VRB_and_DBG_never_beat_the_flags t_no_config_uses_the_defaults
+    t_site_dir_config_reads_its_GLOBAL_twin_first t_default_flag_files_sit_in_the_sites_search_dir
     t_site_conf_that_cannot_be_read_is_an_error t_create_config_never_overwrites
     t_a_level_with_leading_zeros_is_decimal t_volume_option_takes_a_percent_sign t_linux_stereo_control_is_put_back_per_channel
     t_stdin_run_lets_go_of_the_lock_while_it_waits t_silent_run_needs_no_speech_program
     t_force_and_volume_win_over_a_config_without_volume_changes t_MY_SAY_CONFIG_naming_no_file_falls_through_to_the_search
     t_a_lock_with_no_pid_is_taken_over_after_a_second t_a_stale_lock_is_left_alone_while_another_takes_it_over
     t_a_live_owner_ps_cannot_see_is_waited_for t_a_closed_stdout_still_puts_the_volume_back
+    t_MY_SAY_CONFIG_that_is_there_is_read_instead_of_config_and_help_says_so
+    t_docs_name_what_filter_say_speaks_after_a_sender t_docs_name_every_environment_variable_read
+    t_a_stale_lock_that_cannot_be_removed_names_its_owner t_tests_without_perl_say_what_they_need
     t_no_text_is_a_wrong_call t_help_names_every_option_the_parser_takes t_err_codes_unique_in_order_without_gaps"
   SELF=$(self_path)
   # every test function is in the run list, and the list names only those
-  _rt_def=$(sed -n -E 's/^(t_[a-zA-Z0-9_]+)\(\) \{$/\1/p' "$SELF" | grep -v -x -E 't_(fail|pass|eq|has|world|conf|say|run|run_in|calls)' | sort)
+  _rt_def=$(sed -n -E 's/^(t_[a-zA-Z0-9_]+)\(\) \{$/\1/p' "$SELF" | grep -v -x -E 't_(fail|pass|eq|has|world|conf|say|run|run_in|calls|docs)' | sort)
   # shellcheck disable=SC2086  # the run list is split into its names
   _rt_lst=$(printf '%s\n' $T_ALL | sort)
   if [ "$_rt_def" != "$_rt_lst" ]; then
@@ -1166,7 +1254,7 @@ run_tests() { # [FILTER] -- TAP-style: "1..N" first, then "ok K - name" / "not o
 
 ############################################################## main
 
-# The tests point the site file elsewhere; nothing else does.
+# MY_SAY_SITE_CONF names another site file (--help; the tests use it).
 [ -z "$MY_SAY_SITE_CONF" ] || SITE_CONF=$MY_SAY_SITE_CONF
 
 _n=$#

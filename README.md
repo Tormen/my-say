@@ -8,8 +8,8 @@ and on Linux:
     say --volume 40 "backup done"     # at 40%
     say -n "backup done"              # at whatever the volume is; nothing touched
     say -f "disk full"                # even when the output is muted: unmuted, then muted again
-    tail -n 50 mail | say --filter-from --filter-say   # "You've got mail from: Jane", then each 'SAY: ...' line
-    say --run-tests                   # the built-in tests: stubs only, nothing is spoken
+    tail -n 50 mail | say --filter-from --filter-say   # "You've got mail from: Jane", then per 'SAY: ...' line "And he or she says:" and its words
+    say --run-tests                   # the built-in tests: stubs only, nothing is spoken (they need perl and /bin/kill)
 
 `say -h` has every option. `say -v` is the volume, where Apple's `-v` is the
 voice; given a word, it says where Apple's voice option is. To keep Apple's
@@ -17,7 +17,8 @@ voice; given a word, it says where Apple's voice option is. To keep Apple's
 
 ## Install
 
-Copy `my-say` as `say` into a directory ahead of `/usr/bin` in `PATH`:
+Copy `my-say` as `say` into a directory ahead of `/usr/bin` in `PATH` -- as
+root where the directory is root's, as `/usr/local/bin` usually is:
 
     install -m 755 my-say /usr/local/bin/say
 
@@ -38,8 +39,8 @@ Nothing to set up either, once `flite` is installed (`apt install flite`,
 - `OUTPUT_AUDIO_CONTROL` (`Speaker`) gets the volume while speaking -- set it
   to `Master` where the card has no `Speaker`; a missing control is left
   alone, the text still spoken, and `-V` names it;
-- `PCM_OUTPUT_AUDIO_CONTROL` (`PCM`) gets `CHANGE_PCM_VOLUME_TO` or `SAY_PCM`,
-  and 100% with `--volume`;
+- `PCM_OUTPUT_AUDIO_CONTROL` (`PCM`) gets the first of: `$SAY_PCM`, 100%
+  with `--volume`, `CHANGE_PCM_VOLUME_TO` (empty by default: PCM untouched);
 - `--force` also sets `FORCE_AUDIO_CONTROL` (`Master`) to
   `FORCED_MASTER_VOLUME` (100), unmuted.
 
@@ -54,12 +55,17 @@ The programs are picked by what is there, in this order, each a config key:
 `OSASCRIPT_BIN`, else `AMIXER_BIN` for the volume. `say --create-config`
 prints every key with its default. Without a config file the defaults apply.
 
-The config is searched, first found: `$MY_SAY_CONFIG`, `--config <FILE>`, a
-site's `CONFIG_SEARCH_DIR` as `my-say.conf` then `my-say` -- with its
-`.GLOBAL` twin there read first -- `~/.my-say.conf`, `/etc/my-say.conf`,
-`/usr/local/etc/my-say.conf`. A site names its `CONFIG_SEARCH_DIR` in
-`/LINKS/default/site.conf` (a `KEY="value"` line); without that file the step
-is left out.
+The config is the first of these that is there: the file `$MY_SAY_CONFIG`
+names (so it is read instead of `--config`'s), `--config <FILE>`,
+`my-say.conf` then `my-say` in the site's directory, `~/.my-say.conf`,
+`/etc/my-say.conf`, `/usr/local/etc/my-say.conf`.
+
+The site's directory is for a site that keeps its tools' configs in one
+place: it names that place in its site file, `/LINKS/default/site.conf`, with
+a line `CONFIG_SEARCH_DIR="<DIR>"` (`$MY_SAY_SITE_CONF` names another site
+file). Without the site file there is no such directory. A config found there
+may have a twin beside it, `<its name>.GLOBAL`, for what several machines
+share: the twin is read first, so the config's own lines win.
 
 - **Volume**: `--volume` (`40` or `40%`) wins over `$SAY_VOL`, which wins over
   `CHANGE_VOLUME_TO`. `-n` touches no volume at all; with `VOLUME_CHANGES=""`
@@ -74,7 +80,9 @@ is left out.
 - **Log**: every text spoken or printed goes to syslog with the tag `say`.
 - **One at a time**: `LOCK_DIR` (`/tmp/my-say.lock`) holds the run that
   speaks; another waits up to `LOCK_WAIT_SECONDS` (120), then fails. A lock
-  whose process is gone is taken over.
+  whose process is gone is taken over. One left by another user cannot be
+  (`/tmp` lets only its owner remove it): the error names the owner, who
+  removes it, or root does.
 
 ## Learned
 
@@ -88,12 +96,13 @@ is left out.
   and `get volume settings` compile; `output volume` and `output muted` of the
   settings read back as `83|false` (read, nothing set).
 
-### 2026-11-19 23:30  #FROM:the `say` script this replaces (a hand-written file dated 2025-05-29, in no repository)
+### 2026-11-19 23:30  #FROM:the `say` script my-say replaces (a hand-written file dated 2025-05-29, in no repository)
 - It rendered with `/usr/bin/flite` and played with `afplay`, so it could
   speak neither on a Mac (no flite) nor on Linux (no afplay); its volume went
   through a helper script no machine had.
-- Its interface is kept: `--volume/-v`, `--no-volume/-n`, `--force/-f`,
-  `--from-stdin`, `--filter-say`, `--filter-from`, `SAY_VOL`, `SAY_PCM`, the
-  QUIET/SILENT flag files, the syslog tag, and its config keys. Changed: an
-  `$SAY_VOL` no longer beats `--volume` (its help said both ways), a muted
-  output needs `--force`, and `--from-stdin` pauses `PAUSE_SECONDS` (1), not 5.
+
+What follows for my-say: that script's options, `SAY_VOL`, `SAY_PCM`, flag
+files, syslog tag and config keys are kept, so its callers and a config
+written for it go on working (a key my-say does not know is ignored). Three
+things differ: `--volume` beats `$SAY_VOL` (its help said both ways), a muted
+output needs `--force`, and `--from-stdin` pauses `PAUSE_SECONDS` (1), not 5.
